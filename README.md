@@ -1,4 +1,6 @@
-# BiCap Android (`Android_IMAGE_CAPTION` / `bicap-android`)
+# BiCap Android (`bicap-android`)
+
+[![Android CI](https://github.com/DoDucDat642004/bicap-android/actions/workflows/android.yml/badge.svg)](https://github.com/DoDucDat642004/bicap-android/actions/workflows/android.yml)
 
 Native Kotlin Camera2 and Text-to-Speech Android client for **SwinV2-BiCap V6.3**, supporting online FastAPI v1 inference (`RemoteCaptionEngine`) and offline on-device 5-graph ONNX Runtime CPU inference (`OfflineCaptionEngine`).
 
@@ -28,4 +30,4 @@ With a real exported bundle pointed to by `BICAP_TEST_BUNDLE` and `BICAP_TEST_NA
 
 ## Offline Bundle Preparation & Device Acceptance
 
-Generate the Android bundle from a verified V6.3 checkpoint using `deployment/export_android_bundle.py` in [Image-Caption-EN-VN](https://github.com/DoDucDat642004/Image-Caption-EN-VN) (`bicap-image-captioning`), then follow [docs/OFFLINE-ACCEPTANCE.md](docs/OFFLINE-ACCEPTANCE.md) to push the package via `adb` and run `OfflineDeviceParityTest` on a physical ARM64 Android device.
+Generate the Android bundle from a verified V6.3 checkpoint using `deployment/export_android_bundle.py` in [bicap-image-captioning](https://github.com/DoDucDat642004/bicap-image-captioning), then follow [docs/OFFLINE-ACCEPTANCE.md](docs/OFFLINE-ACCEPTANCE.md) to push the package via `adb` and run `OfflineDeviceParityTest` on a physical ARM64 Android device.
