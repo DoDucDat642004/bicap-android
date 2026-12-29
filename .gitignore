@@ -13,3 +13,20 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+# Local development files
+Thumbs.db
+.gradle/
+**/build/
+/.idea/deploymentTargetDropDown.xml
+/.idea/deviceManager.xml
+/.idea/shelf/
+
+# Large local inference artifacts
+/app/src/main/assets/models/
+*.onnx
+*.onnx.data
+*.pt
+*.ptl
+*.safetensors
+.idea/
