@@ -3,165 +3,168 @@ package com.example.android_image_caption
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
-import android.hardware.camera2.*
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraAccessException
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
 import android.os.Handler
-import android.os.HandlerThread
+import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import android.view.TextureView
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.launch
-import java.io.ByteArrayOutputStream
 
-/**
- * Lớp `Camera` : mở camera, hiển thị preview, chụp ảnh và gửi ảnh đi xử lý.
- * @param context Context ứng dụng để truy cập CameraManager.
- * @param textureView TextureView để hiển thị preview camera.
- * @param coroutineScope Scope để thực thi tác vụ bất đồng bộ.
- * @param cameraListener Interface để xử lý ảnh sau khi chụp.
- */
+/** Camera2 preview owned by the Activity lifecycle; all callbacks run on the main looper. */
 class Camera(
     context: Context,
-    private val textureView: TextureView,
-    private val coroutineScope: CoroutineScope,
-    private val cameraListener: ICamera
+    private val view: TextureView,
+    private val onError: () -> Unit
 ) {
+    private val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val handler = Handler(Looper.getMainLooper())
+    private var device: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private var surface: Surface? = null
+    private var opening = false
+    private var generation = 0
 
-    // Biến quản lý Camera
-    private var cameraDevice: CameraDevice? = null
-    private var cameraCaptureSession: CameraCaptureSession? = null
-    private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-
-    // Luồng xử lý riêng Camera
-    private val handlerThread = HandlerThread("CameraThread").apply { start() }
-    private val handler = Handler(handlerThread.looper)
-
-    /**
-     * Mở camera sau khi TextureView đã sẵn sàng.
-     * Nếu TextureView chưa sẵn sàng, sẽ thử lại sau 500ms.
-     */
     @SuppressLint("MissingPermission")
-    internal fun openCamera() {
-        if (textureView.surfaceTexture == null) {
-            Log.e("CameraDebug", "TextureView chưa sẵn sàng, thử lại sau 500ms!")
-            textureView.postDelayed({ openCamera() }, 500)
-            return
-        }
-
+    fun open() {
+        if (opening || device != null || !view.isAvailable) return
+        val texture = view.surfaceTexture ?: return
+        val key = ++generation
+        opening = true
         try {
-            // Lấy ID của camera sau (back camera)
-            val cameraId = cameraManager.cameraIdList.firstOrNull { id ->
-                val characteristics = cameraManager.getCameraCharacteristics(id)
-                characteristics.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
-            } ?: cameraManager.cameraIdList[0]
-
-            Log.d("CameraDebug", "Đang mở Camera ID: $cameraId")
-
-            // Mở camera với ID đã lấy được
-            cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
-                override fun onOpened(camera: CameraDevice) {
-                    Log.d("CameraDebug", "Camera đã mở!")
-                    cameraDevice = camera
-                    startPreview() // Bắt đầu hiển thị preview
-                }
-
-                override fun onDisconnected(camera: CameraDevice) {
-                    Log.e("CameraDebug", "Camera bị ngắt kết nối!")
-                    camera.close()
-                    cameraDevice = null
-                }
-
-                override fun onError(camera: CameraDevice, error: Int) {
-                    Log.e("CameraDebug", "Lỗi Camera: $error")
-                    camera.close()
-                    cameraDevice = null
-                }
-            }, handler)
-
-        } catch (e: Exception) {
-            Log.e("CameraDebug", "Lỗi mở camera: ${e.message}")
-        }
-    }
-
-    /**
-     * Hiển thị preview camera trên TextureView.
-     * Nếu TextureView chưa sẵn sàng, thử lại sau 500ms.
-     */
-    @Suppress("DEPRECATION")
-    private fun startPreview() {
-        if (!textureView.isAvailable || textureView.surfaceTexture == null) {
-            Log.e("CameraDebug", "SurfaceTexture NULL, thử lại sau 500ms!")
-            textureView.postDelayed({ startPreview() }, 500)
-            return
-        }
-
-        val texture = textureView.surfaceTexture!!
-        texture.setDefaultBufferSize(1080, 1920) // Đặt kích thước buffer mặc định
-        val surface = Surface(texture)
-
-        try {
-            // Tạo CaptureRequest để hiển thị preview
-            val captureRequestBuilder = cameraDevice?.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)?.apply {
-                addTarget(surface) // Thêm Surface của TextureView làm mục tiêu hiển thị
+            val id = manager.cameraIdList.firstOrNull {
+                manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) ==
+                    CameraCharacteristics.LENS_FACING_BACK
+            } ?: manager.cameraIdList.firstOrNull()
+            if (id == null) {
+                close()
+                onError()
+                return
             }
-
-            // Tạo CaptureSession để bắt đầu preview
-            cameraDevice?.createCaptureSession(listOf(surface), object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(session: CameraCaptureSession) {
-                    cameraCaptureSession = session
-                    captureRequestBuilder?.let {
-                        cameraCaptureSession?.setRepeatingRequest(it.build(), null, handler)
+            val sizes = manager.getCameraCharacteristics(id)
+                .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?.getOutputSizes(SurfaceTexture::class.java)
+                .orEmpty()
+            val size = sizes
+                .filter { it.width <= 1920 && it.height <= 1080 }
+                .maxByOrNull { it.width.toLong() * it.height }
+                ?: sizes.firstOrNull()
+            if (size != null) {
+                texture.setDefaultBufferSize(size.width, size.height)
+            }
+            manager.openCamera(
+                id,
+                object : CameraDevice.StateCallback() {
+                    override fun onOpened(camera: CameraDevice) {
+                        if (key != generation) {
+                            camera.close()
+                            return
+                        }
+                        opening = false
+                        device = camera
+                        startPreview(camera, texture, key)
                     }
-                    Log.d("CameraDebug", "Camera Preview bắt đầu!")
-                }
 
-                override fun onConfigureFailed(session: CameraCaptureSession) {
-                    Log.e("CameraDebug", "Cấu hình camera thất bại!")
-                }
-            }, handler)
+                    override fun onDisconnected(camera: CameraDevice) = failed(camera, key)
 
-        } catch (e: Exception) {
-            Log.e("CameraDebug", "Lỗi khi bắt đầu preview: ${e.message}")
+                    override fun onError(camera: CameraDevice, error: Int) = failed(camera, key)
+                },
+                handler
+            )
+        } catch (e: CameraAccessException) {
+            Log.w("BiCapCamera", "Failed to open camera", e)
+            close()
+            onError()
+        } catch (e: SecurityException) {
+            Log.w("BiCapCamera", "Camera permission denied", e)
+            close()
+            onError()
+        } catch (e: IllegalArgumentException) {
+            Log.w("BiCapCamera", "Invalid camera configuration", e)
+            close()
+            onError()
         }
     }
 
-    /**
-     * Đóng camera và giải phóng tài nguyên.
-     */
-    internal fun closeCamera() {
-        cameraCaptureSession?.close()
-        cameraCaptureSession = null
-        cameraDevice?.close()
-        cameraDevice = null
-        Log.d("CameraDebug", "Camera đã được đóng!")
-    }
-
-    /**
-     * Chụp ảnh từ TextureView và xử lý (upload hoặc offline).
-     */
-    internal fun captureImage() {
-        val bitmap = textureView.bitmap ?: return // Lấy ảnh từ TextureView
-
-        coroutineScope.launch {
-            if (cameraListener.hasInternetConnection()) { // Kiểm tra mạng
-                // Nếu có mạng, tải ảnh lên server
-                val imageByteArray = bitmapToByteArray(bitmap)
-                cameraListener.uploadImageToServer(imageByteArray)
-                Log.d("CameraDebug", "Tải ảnh lên server...")
-            } else {
-                // Nếu không có mạng, xử lý ảnh offline
-                cameraListener.processImageOffline(bitmap)
-                Log.d("CameraDebug", "Xử lý ảnh offline...")
-            }
+    private fun failed(camera: CameraDevice, key: Int) {
+        camera.close()
+        if (key == generation) {
+            close()
+            onError()
         }
     }
 
-    /**
-     * Chuyển đổi ảnh Bitmap thành mảng byte để gửi lên server.
-     */
-    private fun bitmapToByteArray(bitmap: Bitmap): ByteArray {
-        val outputStream = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, 100, outputStream) // Nén ảnh
-        return outputStream.toByteArray()
+    @Suppress("DEPRECATION")
+    private fun startPreview(camera: CameraDevice, texture: SurfaceTexture, key: Int) {
+        val target = Surface(texture)
+        surface = target
+        try {
+            val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(target)
+            }.build()
+            camera.createCaptureSession(
+                listOf(target),
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(value: CameraCaptureSession) {
+                        if (key != generation) {
+                            value.close()
+                            return
+                        }
+                        try {
+                            value.setRepeatingRequest(request, null, handler)
+                            session = value
+                        } catch (e: CameraAccessException) {
+                            Log.w("BiCapCamera", "Preview request failed", e)
+                            value.close()
+                            close()
+                            onError()
+                        } catch (e: IllegalStateException) {
+                            Log.w("BiCapCamera", "Session closed before preview started", e)
+                            value.close()
+                            close()
+                            onError()
+                        }
+                    }
+
+                    override fun onConfigureFailed(value: CameraCaptureSession) {
+                        value.close()
+                        if (key == generation) {
+                            close()
+                            onError()
+                        }
+                    }
+                },
+                handler
+            )
+        } catch (e: CameraAccessException) {
+            Log.w("BiCapCamera", "Failed to create capture session", e)
+            close()
+            onError()
+        } catch (e: IllegalStateException) {
+            Log.w("BiCapCamera", "Camera closed while creating session", e)
+            close()
+            onError()
+        } catch (e: IllegalArgumentException) {
+            Log.w("BiCapCamera", "Invalid preview surface", e)
+            close()
+            onError()
+        }
+    }
+
+    fun capture(): Bitmap? = if (session != null && view.isAvailable) view.bitmap else null
+
+    fun close() {
+        generation++
+        opening = false
+        session?.close()
+        session = null
+        device?.close()
+        device = null
+        surface?.release()
+        surface = null
     }
 }

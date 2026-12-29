@@ -1,3 +1,7 @@
 <resources>
-    <string name="app_name">Android_IMAGE_CAPTION</string>
+    <string name="app_name">BiCap</string>
+    <string name="vietnamese">Tiếng Việt</string>
+    <string name="capture">Capture</string>
+    <string name="offline_only">Offline only</string>
+    <string name="verify_offline">Verify offline model</string>
 </resources>

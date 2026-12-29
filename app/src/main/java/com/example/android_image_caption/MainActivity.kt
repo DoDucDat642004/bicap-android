@@ -1,310 +1,273 @@
 package com.example.android_image_caption
 
-import android.os.Bundle
 import android.Manifest
-import android.annotation.SuppressLint
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Bundle
 import android.speech.tts.TextToSpeech
-import android.util.Log
 import android.view.TextureView
-import android.widget.Switch
-import android.widget.Toast
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.app.ActivityCompat
-import androidx.core.content.ContextCompat
-import kotlinx.coroutines.*
-import java.util.Locale
-import android.speech.tts.UtteranceProgressListener
 import android.view.View
+import android.widget.Button
 import android.widget.ProgressBar
+import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import com.example.android_image_caption.caption.CaptionError
+import com.example.android_image_caption.caption.CaptionException
+import com.example.android_image_caption.caption.CaptionLanguage
+import com.example.android_image_caption.caption.CaptionRepository
+import com.example.android_image_caption.caption.RemoteCaptionEngine
+import com.example.android_image_caption.caption.CaptionSource
+import com.example.android_image_caption.caption.offline.OfflineCaptionEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.util.Locale
 
-class MainActivity : AppCompatActivity(), ICamera, IModel, TextToSpeech.OnInitListener {
-
-    private lateinit var textureView: TextureView
-    @SuppressLint("UseSwitchCompatOrMaterialCode")
-    private lateinit var languageSwitch: Switch
-    private lateinit var textToSpeech: TextToSpeech
-
-    private lateinit var progressSpinner: ProgressBar
-    private lateinit var linearProgressBar: ProgressBar
-
+class MainActivity : AppCompatActivity() {
+    private lateinit var texture: TextureView
+    private lateinit var languageSwitch: SwitchCompat
+    private lateinit var captureButton: Button
+    private lateinit var offlineSwitch: SwitchCompat
+    private lateinit var verifyOfflineButton: Button
+    private lateinit var status: TextView
+    private lateinit var captionText: TextView
+    private lateinit var progress: ProgressBar
     private lateinit var camera: Camera
-    private lateinit var offlineModel: OfflineModel
-    private lateinit var onlineModel: OnlineModel
+    private lateinit var tts: TextToSpeech
+    private var ttsReady = false
+    private var resumed = false
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var captureJob: Job? = null
+    private val offlineEngine by lazy { OfflineCaptionEngine(applicationContext) }
+    private val repository by lazy {
+        CaptionRepository(RemoteCaptionEngine(BuildConfig.CAPTION_API_URL, BuildConfig.DEBUG), offlineEngine)
+    }
+    private val language get() = if (languageSwitch.isChecked)
+        CaptionLanguage.VIETNAMESE else CaptionLanguage.ENGLISH
+    private fun localized(en: String, vi: String) = if (language == CaptionLanguage.VIETNAMESE) vi else en
 
-    override val coroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        if (it) openCamera() else status.text = localized("Camera permission required.", "Cần quyền camera.")
+    }
 
-    override var selectedLanguage: String = "en"
-
-
-    @SuppressLint("MissingInflatedId")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
-
-        textureView = findViewById(R.id.textureView)
+        texture = findViewById(R.id.textureView)
         languageSwitch = findViewById(R.id.languageSwitch)
-        textToSpeech = TextToSpeech(this, this)
-        progressSpinner = findViewById(R.id.progressSpinner)
-        linearProgressBar = findViewById(R.id.linearProgressBar)
-
-        offlineModel = OfflineModel(this, this)
-        onlineModel = OnlineModel(this)
-
-        selectedLanguage = getSavedLanguage()
-        languageSwitch.isChecked = (selectedLanguage == "vi")
-
-        // Nếu chưa có quyền -> Yêu cầu quyền camera
-        if (!hasPermissions()) {
-            requestPermissions()
-        } else {
-            // Nếu đã có quyền -> Khởi tạo Camera
-            initializeCamera()
+        captureButton = findViewById(R.id.captureButton)
+        offlineSwitch = findViewById(R.id.offlineSwitch)
+        verifyOfflineButton = findViewById(R.id.verifyOfflineButton)
+        offlineEngine.directory.mkdirs()
+        offlineSwitch.isEnabled = false
+        offlineSwitch.setOnCheckedChangeListener { _, _ -> updateStatus() }
+        verifyOfflineButton.setOnClickListener { verifyOffline() }
+        status = findViewById(R.id.statusText)
+        captionText = findViewById(R.id.captionText)
+        progress = findViewById(R.id.progressSpinner)
+        val root = findViewById<View>(R.id.main)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            insets
         }
-
-        setupListeners()
-
-        loadAllModels()
-    }
-
-    private fun setupListeners() {
-        textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-            override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-                openCameraIfReady()
+        camera = Camera(this, texture) {
+            status.text = localized("Camera unavailable.", "Camera không khả dụng.")
+        }
+        languageSwitch.isChecked = getPreferences(MODE_PRIVATE).getBoolean("vietnamese", false)
+        languageSwitch.setOnCheckedChangeListener { _, checked ->
+            getPreferences(MODE_PRIVATE).edit().putBoolean("vietnamese", checked).apply()
+            updateStatus()
+        }
+        texture.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(t: SurfaceTexture, w: Int, h: Int) = openCamera()
+            override fun onSurfaceTextureDestroyed(t: SurfaceTexture): Boolean {
+                camera.close()
+                return true
             }
-            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-                camera.closeCamera()
-                return false
+            override fun onSurfaceTextureSizeChanged(t: SurfaceTexture, w: Int, h: Int) = Unit
+            override fun onSurfaceTextureUpdated(t: SurfaceTexture) = Unit
+        }
+        captureButton.setOnClickListener { capture() }
+        texture.setOnClickListener { capture() }
+        tts = TextToSpeech(this) { result -> ttsReady = result == TextToSpeech.SUCCESS }
+        updateStatus()
+        if (!hasPermission()) permission.launch(Manifest.permission.CAMERA)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        openCamera()
+    }
+
+    override fun onPause() {
+        resumed = false
+        captureJob?.cancel()
+        camera.close()
+        tts.stop()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        offlineEngine.close()
+        camera.close()
+        tts.shutdown()
+        super.onDestroy()
+    }
+
+    private fun hasPermission() = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+        PackageManager.PERMISSION_GRANTED
+
+    private fun openCamera() {
+        if (resumed && hasPermission() && texture.isAvailable) camera.open()
+    }
+
+    private fun connected(): Boolean {
+        val manager = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+        return manager.getNetworkCapabilities(manager.activeNetwork)
+            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+    }
+
+    private fun updateStatus() {
+        status.text = when {
+            offlineSwitch.isChecked && repository.offlineAvailable ->
+                localized("Offline · Images stay on this device.", "Offline · Ảnh chỉ ở trên thiết bị.")
+            offlineSwitch.isChecked ->
+                localized("Verify the offline package again.", "Hãy kiểm chứng lại model offline.")
+            connected() && repository.remoteAvailable ->
+                localized("Online · Images go to your configured server.", "Online · Ảnh gửi tới máy chủ đã cấu hình.")
+            repository.offlineAvailable ->
+                localized("Offline · Verified model is available.", "Offline · Model đã được kiểm chứng.")
+            offlineEngine.installed ->
+                localized("Verify the offline package to use it.", "Kiểm chứng model để dùng offline.")
+            else -> localized("Configure the API or install the offline package.", "Cấu hình API hoặc cài model offline.")
+        }
+        captureButton.text = localized("Capture", "Chụp ảnh")
+        offlineSwitch.text = localized("Offline only", "Chỉ offline")
+        verifyOfflineButton.text = localized("Verify offline model", "Kiểm chứng model offline")
+    }
+
+    private fun verifyOffline() {
+        if (captureJob?.isActive == true) return
+        if (!offlineEngine.installed) {
+            status.text = localized("Install the model package first.", "Hãy cài bộ model offline trước.")
+            return
+        }
+        setBusy(true)
+        status.text = localized("Verifying real model fixtures…", "Đang kiểm chứng model thực tế…")
+        captureJob = scope.launch {
+            try {
+                val report = offlineEngine.verifyOnDevice()
+                status.text = localized("Offline verified on this device", "Offline đã kiểm chứng trên thiết bị") +
+                    " · ${report.images} · ${"%.1f".format(Locale.US, report.meanBilingualSeconds)} s"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: CaptionException) {
+                status.text = if (e.error == CaptionError.OFFLINE_RESOURCE_LIMIT)
+                    localized("Insufficient available device memory.", "Thiết bị không đủ RAM khả dụng.")
+                else localized("Offline verification failed.", "Kiểm chứng offline thất bại.")
+            } catch (e: Exception) {
+                android.util.Log.w("BiCap", "Offline verification failed", e)
+                status.text = localized("Offline verification failed. Check package.", "Kiểm chứng thất bại. Kiểm tra bộ model.")
+            } finally {
+                setBusy(false)
             }
-            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {}
-            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
-        }
-
-        // Chuyển đổi ngôn ngữ
-        languageSwitch.setOnCheckedChangeListener { _, isChecked ->
-            selectedLanguage = if (isChecked) "vi" else "en"
-            saveLanguage(selectedLanguage)
-            val langMessage = if (isChecked) "Bạn đã đổi sang Tiếng Việt" else "You have switched to English"
-            speakText(langMessage, false)
-        }
-
-        // Xử lý chụp ảnh khi nhấn vào TextureView
-        textureView.setOnClickListener {
-            speakText(
-                if (selectedLanguage == "vi") "Chụp ảnh thành công, xin chờ xử lý"
-                else "Photo captured successfully, please wait"
-                , true)
-            camera.captureImage()
         }
     }
 
-    private fun saveLanguage(lang: String) {
-        val sharedPref = getSharedPreferences("AppSettings", MODE_PRIVATE)
-        with(sharedPref.edit()) {
-            putString("selected_language", lang)
-            apply()
+    private fun capture() {
+        if (captureJob?.isActive == true) return
+        if (!hasPermission()) {
+            permission.launch(Manifest.permission.CAMERA)
+            return
         }
-        Log.d("Settings", "Ngôn ngữ đã được lưu: $lang")
-    }
-
-    private fun getSavedLanguage(): String {
-        val sharedPref = getSharedPreferences("AppSettings", MODE_PRIVATE)
-        return sharedPref.getString("selected_language", "en") ?: "en" // Mặc định tiếng Anh
-    }
-
-    private fun loadAllModels() {
-        runOnUiThread {
-            progressSpinner.visibility = View.VISIBLE
-            linearProgressBar.visibility = View.VISIBLE
-            updateProgress(0)
+        val frame = camera.capture()
+        if (frame == null) {
+            status.text = localized("Camera is not ready.", "Camera chưa sẵn sàng.")
+            return
         }
-        offlineModel.loadModel(
-            onLoadComplete = {
-                runOnUiThread {
-                    updateProgress(100)
-                    progressSpinner.visibility = View.GONE
-                    linearProgressBar.visibility = View.GONE
-
-                    val instruction = if (selectedLanguage == "vi") {
-                        "Hệ thống đã sẵn sàng. Nhấn vào màn hình để chụp ảnh. Nhấp vào góc trái trên cùng để đổi ngôn ngữ phù hợp."
-                    } else {
-                        "The system is ready. Tap the screen to capture an image. Click on the top left corner to change the language."
-                    }
-                    speakText(instruction, false)
+        val selected = language
+        val network = connected()
+        val preferOffline = offlineSwitch.isChecked
+        captionText.text = ""
+        setBusy(true)
+        captureJob = scope.launch {
+            try {
+                val jpeg = withContext(Dispatchers.IO) { encode(frame) }
+                val result = repository.caption(jpeg, selected, network, preferOffline)
+                captionText.text = result.text
+                status.text = if (result.source == CaptionSource.OFFLINE)
+                    localized("Offline caption ready.", "Đã tạo mô tả offline.")
+                else localized("Online caption ready.", "Đã tạo mô tả online.")
+                if (ttsReady) {
+                    tts.language = if (selected == CaptionLanguage.VIETNAMESE) Locale("vi", "VN") else Locale.US
+                    tts.speak(result.text, TextToSpeech.QUEUE_FLUSH, null, "caption")
                 }
-            },
-            onProgressUpdate = { progress -> updateProgress(progress) }
-        )
-    }
-
-    private fun updateProgress(progress: Int) {
-        runOnUiThread {
-            linearProgressBar.progress = progress
-            Log.d("Progress", "Tiến trình tải: $progress%")
-        }
-    }
-
-    override fun processImageOffline(bitmap: Bitmap) {
-        blockUI()
-        offlineModel.predict(bitmap, selectedLanguage)
-    }
-
-    override fun uploadImageToServer(imageBytes: ByteArray) {
-        blockUI()
-        onlineModel.uploadImageToServer(imageBytes)
-    }
-
-    override fun hasInternetConnection(): Boolean {
-        val connectivityManager = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
-        val capabilities = connectivityManager.getNetworkCapabilities(connectivityManager.activeNetwork)
-        return capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
-    }
-
-    override fun speakText(text: String, isBlockUI: Boolean) {
-
-        blockUI()
-
-        val selectedLocale = if (selectedLanguage == "vi") Locale("vi", "VN") else Locale.US
-        textToSpeech.language = selectedLocale
-
-        val params = Bundle().apply { putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "TTS_ID") }
-
-        textToSpeech.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(utteranceId: String?) {
-                Log.d("TTS", "Bắt đầu phát âm...")
-            }
-
-            override fun onDone(utteranceId: String?) {
-                runOnUiThread {
-                    Log.d("TTS", "Hoàn thành phát âm!")
-                    unblockUI()  // Chỉ mở UI sau khi nói xong
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: CaptionException) {
+                status.text = when (e.error) {
+                    CaptionError.NOT_CONFIGURED -> localized("Configure the /caption API endpoint.", "Cấu hình endpoint /caption.")
+                    CaptionError.OFFLINE_UNAVAILABLE -> localized("Install and verify the offline model.", "Cài và kiểm chứng model offline.")
+                    CaptionError.OFFLINE_RESOURCE_LIMIT -> localized("Insufficient available device memory.", "Thiết bị không đủ RAM khả dụng.")
+                    CaptionError.OFFLINE_FAILED -> localized("Offline failed. Verify the model again.", "Offline thất bại. Kiểm chứng lại model.")
+                    CaptionError.INVALID_IMAGE -> localized("Invalid or oversized image.", "Ảnh lỗi hoặc quá lớn.")
+                    CaptionError.NETWORK -> localized("Cannot reach the server.", "Không kết nối được máy chủ.")
+                    CaptionError.SERVER -> localized("Server could not create a caption.", "Máy chủ không tạo được mô tả.")
+                    CaptionError.INVALID_RESPONSE -> localized("Incompatible API response.", "API phản hồi không tương thích.")
                 }
+            } catch (e: Exception) {
+                android.util.Log.w("BiCap", "Caption failed", e)
+                status.text = localized("Caption failed. Try again.", "Không thể tạo mô tả. Hãy thử lại.")
+            } finally {
+                frame.recycle()
+                setBusy(false)
             }
+        }
+    }
 
-            @Deprecated("Deprecated in Java")
-            override fun onError(utteranceId: String?) {
-                runOnUiThread {
-                    unblockUI()
+    private fun setBusy(busy: Boolean) {
+        captureButton.isEnabled = !busy
+        texture.isEnabled = !busy
+        languageSwitch.isEnabled = !busy
+        offlineSwitch.isEnabled = !busy && (repository.offlineAvailable || offlineSwitch.isChecked)
+        verifyOfflineButton.isEnabled = !busy
+        progress.visibility = if (busy) View.VISIBLE else View.GONE
+        if (busy) status.text = localized("Creating caption…", "Đang tạo mô tả…")
+    }
+
+    private fun encode(bitmap: Bitmap): ByteArray {
+        val maxEdge = maxOf(bitmap.width, bitmap.height)
+        val scaled = if (maxEdge > 1280) {
+            val factor = 1280.0 / maxEdge
+            Bitmap.createScaledBitmap(bitmap, (bitmap.width * factor).toInt().coerceAtLeast(1),
+                (bitmap.height * factor).toInt().coerceAtLeast(1), true)
+        } else bitmap
+        try {
+            return ByteArrayOutputStream().use {
+                if (!scaled.compress(Bitmap.CompressFormat.JPEG, 90, it)) {
+                    throw CaptionException(CaptionError.INVALID_IMAGE)
                 }
+                it.toByteArray()
             }
-        })
-
-        textToSpeech.speak(text, TextToSpeech.QUEUE_FLUSH, params, "TTS_ID")
-    }
-
-    private fun blockUI() {
-        runOnUiThread {
-            textureView.isEnabled = false
-            languageSwitch.isEnabled = false
-            progressSpinner.visibility = View.VISIBLE
-            Log.d("UI", "UI bị khóa")
-        }
-    }
-
-    private fun unblockUI() {
-        runOnUiThread {
-            textureView.isEnabled = true
-            languageSwitch.isEnabled = true
-            progressSpinner.visibility = View.GONE
-            Log.d("UI", "UI được mở lại")
-        }
-    }
-
-    private fun hasPermissions(): Boolean {
-        return ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-    }
-
-    private fun requestPermissions() {
-        if (ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.CAMERA)) {
-            showToast("Ứng dụng cần quyền camera để hoạt động!")
-        }
-        ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), 101)
-    }
-
-    private fun initializeCamera() {
-        camera = Camera(this, textureView, coroutineScope, this)
-
-        textureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-            override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-                openCameraIfReady()
-            }
-            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {}
-            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-                camera.closeCamera()
-                return false
-            }
-            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
-        }
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-
-        if (requestCode == 101) { // Kiểm tra đúng request code
-            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                Log.d("Permission", "Quyền camera đã được cấp!")
-                initializeCamera() // Khởi tạo camera ngay khi được cấp quyền
-            } else {
-                Log.e("Permission", "Quyền camera bị từ chối!")
-                showToast("Ứng dụng cần quyền camera để hoạt động. Hãy cấp quyền trong cài đặt!")
-            }
-        }
-    }
-
-    private fun openCameraIfReady() {
-        if (::camera.isInitialized && textureView.surfaceTexture != null) {
-            camera.openCamera()
-        } else {
-            textureView.postDelayed({ openCameraIfReady() }, 500)
-        }
-    }
-
-    override fun showToast(message: String) {
-        runOnUiThread { Toast.makeText(this, message, Toast.LENGTH_SHORT).show() }
-    }
-
-    override fun onInit(status: Int) {
-        if (status == TextToSpeech.SUCCESS) {
-
-            val vietnameseStatus = textToSpeech.isLanguageAvailable(Locale("vi", "VN"))
-            val englishStatus = textToSpeech.isLanguageAvailable(Locale.US)
-
-            val missingLanguages = mutableListOf<String>()
-
-            if (vietnameseStatus == TextToSpeech.LANG_MISSING_DATA || vietnameseStatus == TextToSpeech.LANG_NOT_SUPPORTED) {
-                Log.e("TTS", "Thiếu dữ liệu TTS tiếng Việt!")
-                missingLanguages.add("Tiếng Việt")
-            }
-
-            if (englishStatus == TextToSpeech.LANG_MISSING_DATA || englishStatus == TextToSpeech.LANG_NOT_SUPPORTED) {
-                Log.e("TTS", "Thiếu dữ liệu TTS tiếng Anh!")
-                missingLanguages.add("Tiếng Anh")
-            }
-
-            if (missingLanguages.isNotEmpty()) {
-                val missingText = missingLanguages.joinToString(" và ")
-                showToast("Thiếu dữ liệu TTS: $missingText! Đang mở cài đặt...")
-
-                val installIntent = Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA)
-                startActivity(installIntent)
-            } else {
-                Log.d("TTS", "TTS đã sẵn sàng cho cả Tiếng Việt và Tiếng Anh!")
-            }
-
-            val instruction = if (selectedLanguage == "vi") {
-                "Xin hãy chờ 30 giây để hệ thống khởi động."
-            } else {
-                "Please wait 30 seconds for the system to start."
-            }
-            speakText(instruction, true)
-
-        } else {
-            showToast("Lỗi khởi tạo TTS")
+        } finally {
+            if (scaled !== bitmap) scaled.recycle()
         }
     }
 }

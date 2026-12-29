@@ -1,0 +1,6 @@
+# Android SDK path (Android Studio normally sets it)
+# sdk.dir=/Users/<username>/Library/Android/sdk
+# For debug emulator only: http://10.0.2.2:8000/caption
+# For a physical debug device, use the trusted server LAN IP.
+# Release builds require an HTTPS endpoint.
+CAPTION_API_URL=
