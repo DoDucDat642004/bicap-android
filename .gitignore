@@ -30,3 +30,7 @@ Thumbs.db
 *.ptl
 *.safetensors
 .idea/
+
+# Python gate cache
+__pycache__/
+*.py[cod]

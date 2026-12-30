@@ -16,7 +16,7 @@ Camera2 / MainActivity
 
 - **Explicit Routing**: Defaults to **Online** mode; switching to **Offline only** never transmits images over the network.
 - **Per-Process Native Integrity Gate**: Before offline inference is enabled, the app verifies `sha256.json`, `tokenizer_contract.json` (including UTF-8 byte-fallback decode cases), Pillow-compatible `384×384` bicubic RGB preprocessing, ONNX Runtime `extended` optimization vision parity, exact bilingual captions, and available device RAM.
-- **Clean Separation**: Model weights (`~1.05 GiB` FP32 baseline) live in app-scoped external storage (`bicap-v63/`) rather than APK assets or Git. Legacy prototype files are archived under `legacy/`.
+- **Clean Separation**: Model weights (`~1.05 GiB` FP32 baseline) live in app-scoped external storage (`bicap-v63/`) rather than APK assets or Git.
 
 ## Build & Host Verification
 
